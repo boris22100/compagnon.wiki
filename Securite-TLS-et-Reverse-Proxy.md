@@ -4,20 +4,122 @@
 
 Depuis la `v0.7.2`, la vérification TLS est **active par défaut** (`UNIFI_INSECURE_TLS=false`) pour les appels HTTPS et le flux WebSocket `wss://`.
 
-Si votre contrôleur UniFi utilise un certificat auto-signé ou émis par une CA interne :
+### Pourquoi le certificat par défaut d'UniFi OS échoue
 
-1. Exportez le certificat du contrôleur (ou le certificat racine de votre CA interne) au format PEM dans `./data/unifi-ca.pem` :
-   ```bash
-   openssl s_client -showcerts -connect 192.168.1.1:443 </dev/null 2>/dev/null \
-     | openssl x509 -outform PEM > data/unifi-ca.pem
-   ```
-   *(Assurez-vous que le nom d'hôte ou l'IP dans `UNIFI_URL` figure bien dans les SAN du certificat.)*
-2. Renseignez dans `.env` :
-   ```dotenv
-   UNIFI_INSECURE_TLS=false
-   UNIFI_CA_CERT=/data/unifi-ca.pem
-   ```
-3. Si le certificat auto-signé UniFi ne correspond pas à l'IP locale et que vous assumez le risque sur votre LAN, vous pouvez activer explicitement `UNIFI_INSECURE_TLS=true` (un avertissement sera journalisé au démarrage).
+Le certificat auto-signé par défaut (`CN=unifi.local`) ne contient généralement pas l'IP LAN du contrôleur (ex. `192.168.1.1`) dans ses *Subject Alternative Names* (SAN), ce qui provoque :
+
+```text
+verify error:num=64:IP address mismatch
+```
+
+De plus, `rustls` / `rustls-webpki` exige une séparation propre entre une **CA** (`CA:TRUE`) et un **certificat serveur** (`CA:FALSE`).
+
+### Procédure recommandée : CA locale + certificat serveur dédié
+
+#### Étape 1 — Générer la CA locale et le certificat serveur (hors dépôt Git)
+
+Adaptez l'IP (`192.168.1.1`) et le nom DNS éventuel (`unifi.local`) à votre réseau :
+
+```bash
+(
+set -euo pipefail
+mkdir -p ~/unifi-certs
+cd ~/unifi-certs
+umask 077
+
+# 1. Autorité de certification (CA) locale
+openssl req -x509 -newkey rsa:4096 -nodes -sha256 -days 3650 \
+  -keyout ca.key -out ca.crt \
+  -subj "/CN=UniFi Local CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  -addext "subjectKeyIdentifier=hash"
+
+# 2. Clé et demande de certificat (CSR) serveur
+openssl req -newkey rsa:2048 -nodes \
+  -keyout unifi-server.key -out unifi-server.csr \
+  -subj "/CN=unifi.local"
+
+# 3. Extensions feuille compatibles rustls/webpki (remplacer l'IP si nécessaire)
+cat <<'EXT' > server.ext
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = IP:192.168.1.1,DNS:unifi.local
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+EXT
+
+# 4. Signature (validité 365 jours) et vérification
+openssl x509 -req -sha256 -days 365 \
+  -in unifi-server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -out unifi-server.crt -extfile server.ext
+openssl verify -CAfile ca.crt unifi-server.crt
+
+# 5. Copie du seul certificat public de la CA (jamais ca.key !)
+cp ca.crt /home/boris/compagnon/data/unifi-ca.pem
+chmod 644 /home/boris/compagnon/data/unifi-ca.pem
+)
+```
+
+#### Étape 2 — Importer **et activer** le certificat dans UniFi OS
+
+1. Ouvrez l'interface web du contrôleur UniFi et rendez-vous dans **`Settings > Control Plane > Console > Certificates`**.
+2. Cliquez sur **`Add New`** et importez :
+   - **Certificat** : `~/unifi-certs/unifi-server.crt`
+   - **Clé privée** : `~/unifi-certs/unifi-server.key`
+3. Enregistrez, puis **activez explicitement** le nouveau certificat dans la liste (*il ne suffit pas de l'importer*).
+4. Patientez quelques secondes le temps du rechargement d'UniFi OS.
+
+> Ne copiez jamais `ca.key` dans le dépôt ou dans le conteneur Docker.
+
+#### Étape 3 — Vérifier la chaîne TLS depuis l'hôte
+
+```bash
+openssl s_client -connect 192.168.1.1:443 \
+  -CAfile /home/boris/compagnon/data/unifi-ca.pem \
+  -verify_ip 192.168.1.1 </dev/null 2>&1 \
+  | grep -E "depth=|verify error|Verify return code"
+```
+
+Résultat attendu :
+
+```text
+Verify return code: 0 (ok)
+```
+
+*(Si `verify error:num=18:self-signed certificate` ou `num=64:IP address mismatch` apparaît encore, vérifiez que le certificat importé est bien activé dans UniFi OS.)*
+
+#### Étape 4 — Monter la CA dans Docker Compose et configurer `.env`
+
+Si `/data` utilise un **volume nommé Docker**, montez le certificat public sur un chemin dédié en lecture seule (`:ro`) :
+
+```yaml
+volumes:
+  - compagnon_data:/data
+  - ./data/unifi-ca.pem:/certs/unifi-ca.pem:ro
+```
+
+Puis dans `.env` :
+
+```dotenv
+UNIFI_INSECURE_TLS=false
+UNIFI_CA_CERT=/certs/unifi-ca.pem
+```
+
+Recréez le conteneur et contrôlez les logs :
+
+```bash
+docker compose up -d
+docker compose logs --tail=20 unifi-compagnon
+```
+
+Vérification : les logs doivent afficher `CA locale UniFi chargée depuis '/certs/unifi-ca.pem' (1 certificat(s))`, suivis de l'établissement de la session Classic API et du flux WebSocket.
+
+### Dépannage rapide
+
+- **`os error 2 (No such file or directory)`** : le chemin `UNIFI_CA_CERT` n'est pas monté dans le conteneur. Vérifiez avec `docker inspect unifi-compagnon --format '{{range .Mounts}}{{.Type}}: {{.Source}} -> {{.Destination}}{{"\n"}}{{end}}'`.
+- **Contournement temporaire (LAN maîtrisé)** : si vous ne pouvez pas activer de certificat personnalisé, définissez explicitement `UNIFI_INSECURE_TLS=true` et laissez `UNIFI_CA_CERT=` vide (un avertissement est journalisé au démarrage).
 
 ## 2. Authentification & sessions
 
